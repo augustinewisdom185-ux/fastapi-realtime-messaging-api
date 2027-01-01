@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay</title>
+<style>
+:root{--p:#4f46e5;--pl:#eef2ff;--bg:#f1f5f9;--card:#fff;--text:#0f172a;--mute:#64748b;--line:#e2e8f0}
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+body{background:var(--bg);color:var(--text)}
+.hidden{display:none!important}
+input{width:100%;padding:.7rem .9rem;border:1px solid #cbd5e1;border-radius:10px;font-size:.95rem}
+input:focus,button:focus-visible{outline:3px solid #a5b4fc}
+button{padding:.7rem 1rem;border:0;border-radius:10px;background:var(--p);color:#fff;font-weight:600;cursor:pointer}
+button.plain{background:none;color:var(--p)}
+.center{min-height:100vh;display:grid;place-items:center;padding:1.5rem}
+.login{width:100%;max-width:420px;background:var(--card);border-radius:16px;padding:2.5rem 2rem;box-shadow:0 10px 25px -5px #0f172a14;display:grid;gap:1rem}
+.login h1,.login p{text-align:center}
+p,small{color:var(--mute)}
+.note{color:#b91c1c;font-size:.875rem;min-height:1.2em;text-align:center}
+.shell{height:100vh;height:100dvh;display:grid;grid-template-columns:300px 1fr}
+aside{background:var(--card);border-right:1px solid var(--line);padding:1.25rem;display:flex;flex-direction:column;gap:.8rem;min-height:0}
+aside h2{color:var(--p)}
+#list{flex:1;overflow-y:auto}
+#list button{display:block;width:100%;text-align:left;background:none;color:var(--text)}
+#list button.on{background:var(--pl);color:var(--p)}
+main{display:flex;flex-direction:column;min-height:0;min-width:0}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:1rem 1.5rem;display:flex;justify-content:space-between;gap:1rem}
+#thread{flex:1;overflow-y:auto;padding:1.5rem;display:flex;flex-direction:column;gap:.6rem}
+.msg{max-width:75%;padding:.6rem .9rem;border-radius:14px;background:var(--card);align-self:flex-start;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.me{align-self:flex-end;background:var(--p);color:#fff}
+.msg small{display:block;font-size:.7rem;color:inherit;opacity:.7}
+.row{display:flex;gap:.6rem}
+#send{padding:1rem 1.5rem;background:var(--card)}
+@media(max-width:700px){.shell{grid-template-columns:1fr;grid-template-rows:40% 60%}}
+</style>
+</head>
+<body>
+<div id="loginView" class="center">
+  <form id="login" class="login">
+    <h1>Relay</h1>
+    <p>Sign in to your messages</p>
+    <input id="username" class="hidden" placeholder="Username (letters, numbers, _)">
+    <input id="email" placeholder="Email or username" autocomplete="username" required>
+    <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+    <label><input type="checkbox" id="remember" style="width:auto"> Keep me signed in on this device</label>
+    <button id="submit">Sign in</button>
+    <button type="button" id="mode" class="plain">Create an account</button>
+    <div id="note" class="note" role="alert"></div>
+  </form>
+</div>
+
+<div id="app" class="shell hidden">
+  <aside>
+    <h2>Relay</h2>
+    <form id="find" class="row"><input id="who" placeholder="Username to message" required><button>Open</button></form>
+    <div id="list"></div>
+    <small id="me"></small>
+    <button id="logout" class="plain">Sign out</button>
+  </aside>
+  <main>
+    <header><strong id="title">Message center</strong><small id="live"></small></header>
+    <div id="thread"><p>Choose a conversation or type a username to start one.</p></div>
+    <form id="send" class="row hidden"><input id="text" maxlength="2000" placeholder="Write a message" required><button>Send</button></form>
+  </main>
+</div>
+
+<script>
+const API = "/api/v1";
+const $ = id => document.getElementById(id);
+let token = localStorage.getItem("token") || sessionStorage.getItem("token");
+let me, peer, socket, registering = false;
+
+async function api(path, options = {}) {
+  const headers = { ...options.headers };
+  if (token) headers.Authorization = "Bearer " + token;
+  const res = await fetch(API + path, { ...options, headers });
+  const data = res.status === 204 ? null : await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && me) logout();
+    const d = data.detail || data.error;
+    throw new Error(Array.isArray(d) ? d.map(e => e.msg).join(". ") : d || "Request failed");
+  }
+  return data;
+}
+const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const fail = e => me ? alert(e.message) : $("note").textContent = e.message;
+
+$("mode").onclick = () => {
+  registering = !registering;
+  $("username").classList.toggle("hidden", !registering);
+  $("email").placeholder = registering ? "Email" : "Email or username";
+  $("submit").textContent = registering ? "Create account" : "Sign in";
+  $("mode").textContent = registering ? "I already have an account" : "Create an account";
+};
+
+$("login").onsubmit = async e => {
+  e.preventDefault();
+  $("note").textContent = "";
+  try {
+    const email = $("email").value.trim(), password = $("password").value;
+    if (registering) await post("/users/register", { username: $("username").value.trim(), email, password });
+    token = (await api("/users/login", { method: "POST", body: new URLSearchParams({ username: email, password }) })).access_token;
+    ($("remember").checked ? localStorage : sessionStorage).setItem("token", token);
+    await start();
+  } catch (err) { fail(err); }
+};
+
+async function start() {
+  me = await api("/users/me");
+  $("me").textContent = "Signed in as " + me.username;
+  $("loginView").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  connect();
+  await loadList();
+}
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  socket = new WebSocket(`${scheme}://${location.host}${API}/messages/ws?token=${token}`);
+  socket.onopen = () => $("live").textContent = "Live";
+  socket.onclose = () => { $("live").textContent = "Reconnecting"; if (me) setTimeout(() => me && connect(), 3000); };
+  socket.onmessage = async e => {
+    const m = JSON.parse(e.data);
+    await loadList();
+    if (peer && m.sender_id === peer.id) await openChat(peer);
+  };
+}
+
+async function loadList() {
+  const convs = await api("/messages/conversations");
+  const items = await Promise.all(convs.map(async c => {
+    const user = await api("/users/" + (c.user1_id === me.id ? c.user2_id : c.user1_id));
+    const b = document.createElement("button");
+    b.textContent = user.username;
+    b.className = peer && peer.id === user.id ? "on" : "";
+    b.onclick = () => openChat(user, c.id).catch(fail);
+    user.conv = c.id;
+    return b;
+  }));
+  $("list").replaceChildren(...items);
+}
+
+async function openChat(user, conv) {
+  if (!conv) {
+    const convs = await api("/messages/conversations");
+    conv = convs.find(c => c.user1_id === user.id || c.user2_id === user.id)?.id;
+  }
+  peer = user;
+  const msgs = conv ? await api(`/messages/conversations/${conv}?limit=100`) : [];
+  if (peer !== user) return;
+  $("title").textContent = user.username;
+  $("send").classList.remove("hidden");
+  $("thread").replaceChildren(...msgs.reverse().map(m => {
+    if (m.receiver_id === me.id && !m.is_read) api(`/messages/${m.id}/read`, { method: "PATCH" }).catch(() => {});
+    const div = document.createElement("div");
+    div.className = "msg" + (m.sender_id === me.id ? " me" : "");
+    div.textContent = m.content;
+    const time = document.createElement("small");
+    const utc = /Z|\+/.test(m.created_at) ? m.created_at : m.created_at + "Z";
+    time.textContent = new Date(utc).toLocaleString();
+    div.append(time);
+    return div;
+  }));
+  $("thread").scrollTop = $("thread").scrollHeight;
+  await loadList();
+}
+
+$("find").onsubmit = async e => {
+  e.preventDefault();
+  try {
+    await openChat(await api("/users/lookup?username=" + encodeURIComponent($("who").value.trim())));
+    $("who").value = "";
+  } catch (err) { fail(err); }
+};
+
+$("send").onsubmit = async e => {
+  e.preventDefault();
+  const content = $("text").value.trim();
+  if (!content) return;
+  try {
+    await post("/messages/", { receiver_id: peer.id, content });
+    $("text").value = "";
+    await openChat(peer);
+  } catch (err) { fail(err); }
+};
+
+function logout() {
+  localStorage.removeItem("token");
+  sessionStorage.removeItem("token");
+  me = null;
+  socket?.close();
+  location.reload();
+}
+$("logout").onclick = logout;
+if (token) start().catch(() => logout());
+</script>
+</body>
+</html>
